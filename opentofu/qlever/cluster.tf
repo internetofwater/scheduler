@@ -76,7 +76,9 @@ resource "google_container_node_pool" "qlever" {
   # graphdb module's required_providers). GKE adds a provisioning-model label
   # and a default kubelet_config to the pool, and 6.0.1 plans removing them.
   # GKE rejects that update with a 400 ("At least one of [...] must be
-  # specified"). Remove this block once the pin is lifted, e.g. by bumping the
+  # specified"). ignore_changes tells tofu to skip those two fields when
+  # diffing; that's safe because we never set them, so nothing we configured
+  # goes unapplied. Remove this block once the pin is lifted, e.g. by bumping the
   # graphdb module ref, and a plain `tofu plan` shows no node pool changes.
   lifecycle {
     ignore_changes = [
