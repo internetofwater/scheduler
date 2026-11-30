@@ -71,6 +71,19 @@ resource "google_container_node_pool" "qlever" {
     service_account = var.service_account_email
     oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
   }
+
+  # Workaround for the google provider being pinned to 6.0.1 (likely by the
+  # graphdb module's required_providers). GKE adds a provisioning-model label
+  # and a default kubelet_config to the pool, and 6.0.1 plans removing them.
+  # GKE rejects that update with a 400 ("At least one of [...] must be
+  # specified"). Remove this block once the pin is lifted, e.g. by bumping the
+  # graphdb module ref, and a plain `tofu plan` shows no node pool changes.
+  lifecycle {
+    ignore_changes = [
+      node_config[0].resource_labels,
+      node_config[0].kubelet_config,
+    ]
+  }
 }
 
 # The Ingress load balancer is global, so it needs a global address;
