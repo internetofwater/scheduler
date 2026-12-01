@@ -4,7 +4,7 @@
 
 from collections import deque
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass
 from datetime import datetime
@@ -277,13 +277,22 @@ def harvested_sitemap_ids() -> list[str]:
     return sorted(sitemap_ids)
 
 
+class NquadsGenerationConfig(NquadsConfig):
+    """The nabu settings for the nquads export plus how it is run"""
+
+    # how many sitemaps to convert to nquads at the same time; each one runs
+    # its own nabu container and writes its own file. Lower this if the
+    # containers run out of memory or cpu
+    concurrent_nquad_conversions: int = 4
+
+
 @asset(
     deps=[harvest_sitemap, harvest_bulk_sitemap],
     # this is put in a separate group since it is potentially expensive
     # and thus we don't want to run it automatically
     group_name=EXPORT_GROUP,
 )
-def nquads_for_all_sources(config: NquadsConfig):
+def nquads_for_all_sources(config: NquadsGenerationConfig):
     """
     Generate gzipped nquads for every harvested parquet file and put them in one folder.
     Nquads are not stored in s3 so they are generated on the fly with nabu; they are kept
@@ -293,12 +302,37 @@ def nquads_for_all_sources(config: NquadsConfig):
     shutil.rmtree(GEOCONNEX_GRAPH_DIRECTORY, ignore_errors=True)
     GEOCONNEX_GRAPH_DIRECTORY.mkdir(parents=True)
 
-    for sitemap_id in harvested_sitemap_ids():
+    def generate(sitemap_id: str) -> None:
         output_file = GEOCONNEX_GRAPH_DIRECTORY / f"{sitemap_id}.nq.gz"
         get_dagster_logger().info(
             f"Generating nquads for '{sitemap_id}' at {output_file.absolute()}"
         )
         NquadsContainer(sitemap_id).run(output_file, config)
+
+    # each sitemap is converted by its own nabu container, named after the
+    # sitemap, into its own file, so they can run at the same time; the threads
+    # mostly wait on the containers and on gzip, which releases the GIL
+    failed: dict[str, BaseException] = {}
+    with ThreadPoolExecutor(
+        max_workers=max(1, config.concurrent_nquad_conversions)
+    ) as pool:
+        futures = {
+            pool.submit(generate, sitemap_id): sitemap_id
+            for sitemap_id in harvested_sitemap_ids()
+        }
+        for future in as_completed(futures):
+            if error := future.exception():
+                get_dagster_logger().error(
+                    f"Generating nquads for '{futures[future]}' failed: {error}"
+                )
+                failed[futures[future]] = error
+
+    # let every other sitemap finish first so one failure
+    # doesn't throw away the work done for the rest
+    if failed:
+        raise Exception(
+            f"Generating nquads failed for {len(failed)} sitemaps: {sorted(failed)}"
+        ) from next(iter(failed.values()))
 
 
 def features_from_harvested_parquet(
@@ -365,31 +399,103 @@ def append_to_postgis(
     )
 
 
+def etag_file(harvested_parquet: Path) -> Path:
+    """
+    Sidecar file next to a downloaded parquet that holds the etag of the s3 object
+    it matches, so an unchanged file does not have to be downloaded again
+    """
+    return harvested_parquet.with_name(f"{harvested_parquet.name}.etag")
+
+
+def normalize_etag(etag: str | None) -> str:
+    # some s3 apis return the etag with the quotes from the http header
+    return (etag or "").strip('"')
+
+
+def record_etag(harvested_parquet: Path, etag: str | None) -> None:
+    """Record which version of the s3 object a local parquet file matches"""
+    if normalize_etag(etag):
+        etag_file(harvested_parquet).write_text(normalize_etag(etag))
+
+
+def harvested_parquet_etags() -> dict[str, str]:
+    """Map the id of every sitemap with a harvested parquet file in s3 to the etag of that file"""
+    s3 = S3()
+    etags = {}
+    for obj in s3.client.list_objects(
+        s3.bucket, prefix=STRUCTURED_PARQUET_PREFIX_IN_S3, recursive=True
+    ):
+        assert obj.object_name, "object_name should not be empty"
+        if obj.object_name.endswith(".parquet"):
+            etags[Path(obj.object_name).stem] = normalize_etag(obj.etag)
+    assert etags, (
+        f"No harvested parquet files were found under {STRUCTURED_PARQUET_PREFIX_IN_S3}"
+    )
+    return etags
+
+
 @asset(deps=[harvest_sitemap, harvest_bulk_sitemap], group_name=EXPORT_GROUP)
 def pull_harvested_parquet():
-    """Download the parquet file harvested by nabu for every sitemap"""
-    # start fresh so that parquet for sitemaps which were removed is not kept
-    shutil.rmtree(HARVESTED_PARQUET_DIRECTORY, ignore_errors=True)
-    HARVESTED_PARQUET_DIRECTORY.mkdir(parents=True)
+    """
+    Download the parquet file harvested by nabu for every sitemap. A file already
+    on disk is only downloaded again if the object in s3 changed since
+    """
+    HARVESTED_PARQUET_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    remote_etags = harvested_parquet_etags()
+
+    # remove the parquet of sitemaps which were removed, along with
+    # anything left over from an interrupted run
+    for file in HARVESTED_PARQUET_DIRECTORY.iterdir():
+        sitemap_id = file.name.split(".parquet")[0]
+        if sitemap_id not in remote_etags or not file.name.endswith(
+            (".parquet", ".parquet.etag")
+        ):
+            get_dagster_logger().info(f"Removing {file} as it is no longer harvested")
+            if file.is_dir():
+                shutil.rmtree(file)
+            else:
+                file.unlink()
 
     s3 = S3()
+    skipped: list[str] = []
 
     def download(sitemap_id: str) -> None:
         harvested_parquet = HARVESTED_PARQUET_DIRECTORY / f"{sitemap_id}.parquet"
+        etag = remote_etags[sitemap_id]
+        sidecar = etag_file(harvested_parquet)
+        if (
+            etag
+            and harvested_parquet.exists()
+            and sidecar.exists()
+            and sidecar.read_text() == etag
+        ):
+            skipped.append(sitemap_id)
+            return
+        # remove the old etag first so an interrupted download is never mistaken
+        # for an up to date file
+        sidecar.unlink(missing_ok=True)
         get_dagster_logger().info(
             f"Downloading harvested parquet for '{sitemap_id}' to {harvested_parquet}"
         )
-        s3.client.fget_object(
+        obj = s3.client.fget_object(
             s3.bucket,
-            f"{STRUCTURED_PARQUET_PREFIX_IN_S3}{sitemap_id}.parquet",
+            harvested_parquet_remote_path(sitemap_id),
             str(harvested_parquet),
         )
+        # use the etag of what was downloaded in case the object
+        # changed since it was listed
+        record_etag(harvested_parquet, obj.etag)
 
     # the downloads are network bound so they can run in threads; the minio client
     # is thread safe and its connection pool is larger than the number of workers
     with ThreadPoolExecutor(max_workers=HARVESTED_PARQUET_DOWNLOAD_WORKERS) as pool:
         # list() so that an exception in any download is raised here
-        list(pool.map(download, harvested_sitemap_ids()))
+        list(pool.map(download, sorted(remote_etags)))
+
+    get_dagster_logger().info(
+        f"Skipped downloading {len(skipped)} harvested parquet files which are "
+        f"unchanged in s3: {sorted(skipped)}"
+    )
 
 
 def wrap_longitudes(geometries: np.ndarray) -> np.ndarray:
@@ -587,13 +693,17 @@ def optimize_harvested_parquet(config: ExportCacheConfig):
             f"v{OPTIMIZED_PARQUET_VERSION}:{multihash_sha256_file(harvested_parquet)}"
         )
         get_dagster_logger().info(f"Optimizing harvested parquet for '{sitemap_id}'")
+        # the file is rewritten in place so it won't match s3 until it is uploaded
+        etag_file(harvested_parquet).unlink(missing_ok=True)
         optimize_harvested_parquet_file(harvested_parquet, sitemap_id)
-        s3.client.fput_object(
+        result = s3.client.fput_object(
             s3.bucket,
             remote_path,
             str(harvested_parquet),
             metadata={PARQUET_CONTENT_HASH_METADATA_KEY: content_hash},
         )
+        # the next pull can keep this file since it is what is now in s3
+        record_etag(harvested_parquet, result.etag)
 
     get_dagster_logger().info(
         f"Skipped optimizing {len(skipped)} sitemaps whose parquet was already "
