@@ -1,6 +1,7 @@
 # Copyright 2025 Lincoln Institute of Land Policy
 # SPDX-License-Identifier: Apache-2.0
 
+import io
 import os
 
 from userCode.lib.classes import RcloneClient, S3
@@ -43,3 +44,19 @@ def assert_rclone_config_is_accessible():
     location = RcloneClient.get_config_path()
     assert location.parent.exists(), f"{location} does not exist"
     assert os.system(f"{RcloneClient.get_bin()} version") == 0
+
+
+def test_s3_user_metadata():
+    s3 = S3()
+    s3.client.put_object(
+        S3_DEFAULT_BUCKET,
+        "metadataKey",
+        io.BytesIO(b"test"),
+        4,
+        metadata={"geoconnex-content-hash": "v1:abc"},
+    )
+    assert s3.user_metadata("metadataKey", "geoconnex-content-hash") == "v1:abc"
+    assert s3.user_metadata("metadataKey", "missing-key") is None
+    s3.client.remove_object(S3_DEFAULT_BUCKET, "metadataKey")
+
+    assert s3.user_metadata("doesNotExist", "geoconnex-content-hash") is None

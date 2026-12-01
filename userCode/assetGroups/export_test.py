@@ -610,3 +610,227 @@ def test_optimize_harvested_parquet_file_row_group_max_rows(tmp_path, monkeypatc
     export.optimize_harvested_parquet_file(harvested_parquet, "test")
 
     assert row_group_sizes(harvested_parquet) == [DUCKDB_VECTOR_SIZE] * 3
+
+
+class FakeS3:
+    """Stands in for the S3 client so the export caching can be tested without uploads"""
+
+    bucket = "test"
+
+    def __init__(self):
+        # remote path -> user metadata
+        self.objects: dict[str, dict[str, str]] = {}
+        self.uploads: list[str] = []
+        self.client = self
+
+    def user_metadata(self, remote_path: str, key: str) -> str | None:
+        return self.objects.get(remote_path, {}).get(key)
+
+    def fput_object(self, bucket, remote_path, file_path, metadata):
+        self.objects[remote_path] = dict(metadata)
+        self.uploads.append(remote_path)
+        return FakeListedObject(remote_path, f"etag-{len(self.uploads)}")
+
+    def load_stream(self, stream, remote_path, content_length, content_type, headers):
+        self.objects[remote_path] = dict(headers)
+        self.uploads.append(remote_path)
+
+
+def test_optimize_harvested_parquet_skips_already_optimized(tmp_path, monkeypatch):
+    """Only parquet which was harvested again since the last optimization is optimized and uploaded"""
+    from shapely.geometry import Point
+
+    fake_s3 = FakeS3()
+    monkeypatch.setattr(export, "S3", lambda: fake_s3)
+    monkeypatch.setattr(export, "HARVESTED_PARQUET_DIRECTORY", tmp_path)
+    optimized_calls = []
+    monkeypatch.setattr(
+        export,
+        "optimize_harvested_parquet_file",
+        lambda path, sitemap_id: optimized_calls.append(sitemap_id),
+    )
+    for sitemap_id in ["a", "b"]:
+        write_nabu_parquet(tmp_path / f"{sitemap_id}.parquet", ["1"], [Point(0, 0)])
+
+    export.optimize_harvested_parquet(export.ExportCacheConfig())
+    assert optimized_calls == ["a", "b"]
+    hash_a = fake_s3.user_metadata(
+        export.harvested_parquet_remote_path("a"),
+        export.PARQUET_CONTENT_HASH_METADATA_KEY,
+    )
+    assert export.is_optimized(hash_a)
+    # the optimized file matches what is now in s3 so the next pull keeps it
+    assert export.etag_file(tmp_path / "a.parquet").read_text() == "etag-1"
+
+    # a harvest of 'b' overwrites it in s3 which drops the metadata
+    del fake_s3.objects[export.harvested_parquet_remote_path("b")]
+    optimized_calls.clear()
+    export.optimize_harvested_parquet(export.ExportCacheConfig())
+    assert optimized_calls == ["b"]
+
+    # bumping the version reoptimizes everything
+    monkeypatch.setattr(export, "OPTIMIZED_PARQUET_VERSION", "2")
+    optimized_calls.clear()
+    export.optimize_harvested_parquet(export.ExportCacheConfig())
+    assert optimized_calls == ["a", "b"]
+
+    # the run config can force a rebuild of one or all sitemaps
+    optimized_calls.clear()
+    export.optimize_harvested_parquet(
+        export.ExportCacheConfig(force_rebuild_sitemaps=["a"])
+    )
+    assert optimized_calls == ["a"]
+    optimized_calls.clear()
+    export.optimize_harvested_parquet(export.ExportCacheConfig(force_rebuild=True))
+    assert optimized_calls == ["a", "b"]
+
+
+def test_pmtiles_from_harvested_parquet_skips_unchanged(tmp_path, monkeypatch):
+    """Pmtiles are only regenerated for parquet whose content hash changed"""
+    from shapely.geometry import Point
+
+    fake_s3 = FakeS3()
+    monkeypatch.setattr(export, "S3", lambda: fake_s3)
+    monkeypatch.setattr(export, "RUNNING_AS_TEST_OR_DEV", lambda: False)
+    parquet_dir = tmp_path / "parquet"
+    parquet_dir.mkdir()
+    monkeypatch.setattr(export, "HARVESTED_PARQUET_DIRECTORY", parquet_dir)
+    monkeypatch.setattr(export, "ASSETS_DIRECTORY", tmp_path / "assets")
+    generated_calls = []
+
+    def fake_generate(harvested_parquet, sitemap_id, pmtiles_dir, features_dir):
+        generated_calls.append(sitemap_id)
+        pmtiles_file = pmtiles_dir / f"{sitemap_id}.pmtiles"
+        pmtiles_file.write_bytes(b"tiles")
+        return pmtiles_file
+
+    monkeypatch.setattr(export, "generate_pmtiles", fake_generate)
+    for sitemap_id in ["a", "b"]:
+        write_nabu_parquet(parquet_dir / f"{sitemap_id}.parquet", ["1"], [Point(0, 0)])
+        fake_s3.objects[export.harvested_parquet_remote_path(sitemap_id)] = {
+            export.PARQUET_CONTENT_HASH_METADATA_KEY: f"v1:{sitemap_id}-hash-1"
+        }
+
+    export.pmtiles_from_harvested_parquet(export.ExportCacheConfig())
+    assert generated_calls == ["a", "b"]
+    assert fake_s3.user_metadata(
+        export.pmtiles_remote_path("a"), export.PMTILES_SOURCE_HASH_METADATA_KEY
+    ) == export.pmtiles_source_hash("v1:a-hash-1")
+
+    # nothing changed so nothing is regenerated
+    generated_calls.clear()
+    export.pmtiles_from_harvested_parquet(export.ExportCacheConfig())
+    assert generated_calls == []
+
+    # 'b' was reharvested and optimized with new content
+    fake_s3.objects[export.harvested_parquet_remote_path("b")] = {
+        export.PARQUET_CONTENT_HASH_METADATA_KEY: "v1:b-hash-2"
+    }
+    export.pmtiles_from_harvested_parquet(export.ExportCacheConfig())
+    assert generated_calls == ["b"]
+
+    # the run config can force a rebuild of one or all sitemaps
+    generated_calls.clear()
+    export.pmtiles_from_harvested_parquet(
+        export.ExportCacheConfig(force_rebuild_sitemaps=["a"])
+    )
+    assert generated_calls == ["a"]
+    generated_calls.clear()
+    export.pmtiles_from_harvested_parquet(export.ExportCacheConfig(force_rebuild=True))
+    assert generated_calls == ["a", "b"]
+
+
+class FakeListedObject:
+    def __init__(self, object_name: str, etag: str):
+        self.object_name = object_name
+        self.etag = etag
+
+
+class FakeDownloadS3:
+    """Stands in for the S3 client so the harvested parquet download cache can be tested"""
+
+    bucket = "test"
+
+    def __init__(self, etags: dict[str, str]):
+        # sitemap id -> etag of its parquet in s3
+        self.etags = etags
+        self.downloads: list[str] = []
+        self.client = self
+
+    def list_objects(self, bucket, prefix, recursive):
+        return [
+            FakeListedObject(export.harvested_parquet_remote_path(id), f'"{etag}"')
+            for id, etag in self.etags.items()
+        ]
+
+    def fget_object(self, bucket, remote_path, file_path):
+        sitemap_id = Path(remote_path).stem
+        self.downloads.append(sitemap_id)
+        Path(file_path).write_text(f"contents {self.etags[sitemap_id]}")
+        return FakeListedObject(remote_path, self.etags[sitemap_id])
+
+
+def test_pull_harvested_parquet_only_downloads_changed_files(tmp_path, monkeypatch):
+    fake_s3 = FakeDownloadS3({"a": "etag-a-1", "b": "etag-b-1"})
+    monkeypatch.setattr(export, "S3", lambda: fake_s3)
+    monkeypatch.setattr(export, "HARVESTED_PARQUET_DIRECTORY", tmp_path)
+
+    export.pull_harvested_parquet()
+    assert sorted(fake_s3.downloads) == ["a", "b"]
+    assert export.etag_file(tmp_path / "a.parquet").read_text() == "etag-a-1"
+
+    # nothing changed so nothing is downloaded
+    fake_s3.downloads.clear()
+    export.pull_harvested_parquet()
+    assert fake_s3.downloads == []
+
+    # 'b' was harvested again, 'a' was removed from the sitemap index, and a
+    # partial download was left behind by an interrupted run
+    fake_s3.etags = {"b": "etag-b-2"}
+    (tmp_path / "b.parquet.etag-b-2.part.minio").write_text("partial")
+    export.pull_harvested_parquet()
+    assert fake_s3.downloads == ["b"]
+    assert (tmp_path / "b.parquet").read_text() == "contents etag-b-2"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "b.parquet",
+        "b.parquet.etag",
+    ]
+
+    # a local file without its etag, e.g. one that failed part way through
+    # being optimized, is downloaded again
+    export.etag_file(tmp_path / "b.parquet").unlink()
+    fake_s3.downloads.clear()
+    export.pull_harvested_parquet()
+    assert fake_s3.downloads == ["b"]
+
+
+def test_nquads_for_all_sources_runs_sitemaps_concurrently(tmp_path, monkeypatch):
+    """Every sitemap is converted even if one fails, and the failure is still raised"""
+    import threading
+
+    monkeypatch.setattr(export, "GEOCONNEX_GRAPH_DIRECTORY", tmp_path / "graph")
+    monkeypatch.setattr(export, "harvested_sitemap_ids", lambda: ["a", "b", "c"])
+    # every container waits until the others have started, which
+    # only finishes if they all run at the same time
+    all_started = threading.Barrier(3, timeout=10)
+
+    class FakeNquadsContainer:
+        def __init__(self, sitemap_id):
+            self.sitemap_id = sitemap_id
+
+        def run(self, output_file, config):
+            all_started.wait()
+            if self.sitemap_id == "b":
+                raise Exception("nabu failed")
+            output_file.write_text("nquads")
+
+    monkeypatch.setattr(export, "NquadsContainer", FakeNquadsContainer)
+
+    with pytest.raises(Exception, match=r"failed for 1 sitemaps: \['b'\]"):
+        export.nquads_for_all_sources(
+            export.NquadsGenerationConfig(concurrent_nquad_conversions=3)
+        )
+    assert sorted(p.name for p in (tmp_path / "graph").iterdir()) == [
+        "a.nq.gz",
+        "c.nq.gz",
+    ]
