@@ -134,6 +134,25 @@ HARVESTED_PARQUET_ROW_GROUP_MAX_ROWS = 150_000
 # how many harvested parquet files to download from s3 at the same time
 HARVESTED_PARQUET_DOWNLOAD_WORKERS = 16
 
+# The optimized parquet and the pmtiles in s3 are tagged with user metadata so an
+# export only redoes the work for the sitemaps that were harvested again since the
+# last one. A harvest overwrites the parquet in s3 which drops the tag, so a parquet
+# with the tag is known to be optimized already. The tag on the parquet is the hash
+# of what nabu wrote and the tag on the pmtiles is the parquet tag it was built
+# from, so a pmtiles file is only rebuilt when its parquet changed.
+# The hashes are kept in s3 metadata rather than the parquet footer since gpio can
+# not add footer keys while it sorts, and adding them after would mean a second
+# rewrite of every file.
+# Bump a version to force the files to be regenerated after changing how they are made
+OPTIMIZED_PARQUET_VERSION = "1"
+PMTILES_VERSION = "1"
+# user metadata key on the optimized parquet; its value is the optimizer version and
+# the hash of the parquet that nabu harvested
+PARQUET_CONTENT_HASH_METADATA_KEY = "geoconnex-content-hash"
+# user metadata key on a pmtiles file; its value is the pmtiles version and the
+# content hash of the parquet it was generated from
+PMTILES_SOURCE_HASH_METADATA_KEY = "geoconnex-source-hash"
+
 DEVELOPMENT_BRANCH_IN_LAKEFS = "develop"
 
 QUERIES_DIRECTORY = Path(__file__).parent / "queries"
@@ -507,28 +526,118 @@ def optimize_harvested_parquet_file(harvested_parquet: Path, sitemap_id: str) ->
     optimized_parquet.replace(harvested_parquet)
 
 
+def harvested_parquet_remote_path(sitemap_id: str) -> str:
+    return f"{STRUCTURED_PARQUET_PREFIX_IN_S3}{sitemap_id}.parquet"
+
+
+def pmtiles_remote_path(sitemap_id: str) -> str:
+    # the s3 client url encodes the object key, so the raw sitemap id
+    # can be used both here and when fetching the object
+    return f"{EXPORTS_PREFIX_IN_S3}pmtiles/{sitemap_id}.pmtiles"
+
+
+def is_optimized(parquet_content_hash: str | None) -> bool:
+    """Whether the content hash on a parquet in s3 means it was optimized by the current optimizer"""
+    return parquet_content_hash is not None and parquet_content_hash.startswith(
+        f"v{OPTIMIZED_PARQUET_VERSION}:"
+    )
+
+
+def pmtiles_source_hash(parquet_content_hash: str) -> str:
+    """The hash that identifies a pmtiles file built from a given parquet by the current pmtiles code"""
+    return f"v{PMTILES_VERSION}:{parquet_content_hash}"
+
+
+class ExportCacheConfig(Config):
+    """
+    Run config for the exports that skip sitemaps whose data is unchanged; set it
+    in the launchpad to regenerate files without bumping a version in the code
+    """
+
+    # regenerate the files for every sitemap even if they look unchanged
+    force_rebuild: bool = False
+    # regenerate the files for just these sitemap ids even if they look unchanged
+    force_rebuild_sitemaps: list[str] = []
+
+    def forced(self, sitemap_id: str) -> bool:
+        return self.force_rebuild or sitemap_id in self.force_rebuild_sitemaps
+
+
 @asset(deps=[pull_harvested_parquet], group_name=EXPORT_GROUP)
-def optimize_harvested_parquet():
+def optimize_harvested_parquet(config: ExportCacheConfig):
     """
     Optimize the harvested parquet for every sitemap and upload it back to s3 so
-    the files published in the STAC catalog match the ones used for the exports
+    the files published in the STAC catalog match the ones used for the exports.
+    Parquet which was already optimized and not harvested again since is skipped
     """
     s3 = S3()
+    skipped = []
     for harvested_parquet in sorted(HARVESTED_PARQUET_DIRECTORY.glob("*.parquet")):
         sitemap_id = harvested_parquet.stem
+        remote_path = harvested_parquet_remote_path(sitemap_id)
+        if not config.forced(sitemap_id) and is_optimized(
+            s3.user_metadata(remote_path, PARQUET_CONTENT_HASH_METADATA_KEY)
+        ):
+            skipped.append(sitemap_id)
+            continue
+
+        # hash what nabu wrote so an identical harvest gives the same hash
+        # and the pmtiles for it don't need to be regenerated
+        content_hash = (
+            f"v{OPTIMIZED_PARQUET_VERSION}:{multihash_sha256_file(harvested_parquet)}"
+        )
         get_dagster_logger().info(f"Optimizing harvested parquet for '{sitemap_id}'")
         optimize_harvested_parquet_file(harvested_parquet, sitemap_id)
         s3.client.fput_object(
             s3.bucket,
-            f"{STRUCTURED_PARQUET_PREFIX_IN_S3}{sitemap_id}.parquet",
+            remote_path,
             str(harvested_parquet),
+            metadata={PARQUET_CONTENT_HASH_METADATA_KEY: content_hash},
         )
+
+    get_dagster_logger().info(
+        f"Skipped optimizing {len(skipped)} sitemaps whose parquet was already "
+        f"optimized and not harvested since: {skipped}"
+    )
+
+
+def generate_pmtiles(
+    harvested_parquet: Path, sitemap_id: str, pmtiles_dir: Path, features_dir: Path
+) -> Path | None:
+    """
+    Generate a pmtiles file for the features in a harvested parquet file, or
+    return None if it has no features with a geometry
+    """
+    gdf = features_from_harvested_parquet(harvested_parquet, sitemap_id)
+    if gdf.empty:
+        get_dagster_logger().warning(
+            f"Sitemap '{sitemap_id}' has no features with a geometry; skipping"
+        )
+        return None
+    # sitemap ids may contain characters that are not safe for filenames
+    sanitized_name = sanitize_filename(sitemap_id)
+    # only write the columns needed for the tiles so the
+    # large jsonld column is not included in them
+    features_file = features_dir / f"{sanitized_name}.parquet"
+    gdf.to_parquet(features_file)
+
+    pmtiles_file = pmtiles_dir / f"{sanitized_name}.pmtiles"
+    get_dagster_logger().info(f"Generating pmtiles for sitemap '{sitemap_id}'")
+    # requires tippecanoe to be installed and on the PATH
+    gpio.ops.create_pmtiles(
+        str(features_file),
+        str(pmtiles_file),
+        force=True,
+    )
+    features_file.unlink()
+    return pmtiles_file
 
 
 @asset(deps=[optimize_harvested_parquet], group_name=EXPORT_GROUP)
-def pmtiles_from_harvested_parquet():
+def pmtiles_from_harvested_parquet(config: ExportCacheConfig):
     """
-    Generate one pmtiles file per sitemap that represents all locations in the Geoconnex graph
+    Generate one pmtiles file per sitemap that represents all locations in the Geoconnex graph.
+    A pmtiles file in s3 that was built from the current version of its parquet is not regenerated
     """
     pmtiles_dir = ASSETS_DIRECTORY / "pmtiles"
 
@@ -536,56 +645,67 @@ def pmtiles_from_harvested_parquet():
     shutil.rmtree(pmtiles_dir, ignore_errors=True)
     pmtiles_dir.mkdir(parents=True)
 
-    pmtiles_to_sitemap_id: dict[Path, str] = {}
+    # pmtiles are generated but never uploaded in test mode,
+    # so there is nothing in s3 to compare against
+    upload = not RUNNING_AS_TEST_OR_DEV()
+    if not upload:
+        get_dagster_logger().warning(
+            "Skipping the pmtiles upload as we are running in test mode"
+        )
+    s3 = S3()
+
+    generated: list[str] = []
+    unchanged: list[str] = []
     with tempfile.TemporaryDirectory() as features_dir:
         for harvested_parquet in sorted(HARVESTED_PARQUET_DIRECTORY.glob("*.parquet")):
             sitemap_id = harvested_parquet.stem
-            gdf = features_from_harvested_parquet(harvested_parquet, sitemap_id)
-            if gdf.empty:
-                get_dagster_logger().warning(
-                    f"Sitemap '{sitemap_id}' has no features with a geometry; skipping"
-                )
+            remote_path = pmtiles_remote_path(sitemap_id)
+
+            parquet_content_hash = s3.user_metadata(
+                harvested_parquet_remote_path(sitemap_id),
+                PARQUET_CONTENT_HASH_METADATA_KEY,
+            ) or multihash_sha256_file(harvested_parquet)
+            source_hash = pmtiles_source_hash(parquet_content_hash)
+            if (
+                upload
+                and not config.forced(sitemap_id)
+                and s3.user_metadata(remote_path, PMTILES_SOURCE_HASH_METADATA_KEY)
+                == source_hash
+            ):
+                unchanged.append(sitemap_id)
                 continue
-            # sitemap ids may contain characters that are not safe for filenames
-            sanitized_name = sanitize_filename(sitemap_id)
-            # only write the columns needed for the tiles so the
-            # large jsonld column is not included in them
-            features_file = Path(features_dir) / f"{sanitized_name}.parquet"
-            gdf.to_parquet(features_file)
 
-            pmtiles_file = pmtiles_dir / f"{sanitized_name}.pmtiles"
-            get_dagster_logger().info(f"Generating pmtiles for sitemap '{sitemap_id}'")
-            # requires tippecanoe to be installed and on the PATH
-            gpio.ops.create_pmtiles(
-                str(features_file),
-                str(pmtiles_file),
-                force=True,
+            pmtiles_file = generate_pmtiles(
+                harvested_parquet, sitemap_id, pmtiles_dir, Path(features_dir)
             )
-            pmtiles_to_sitemap_id[pmtiles_file] = sitemap_id
+            if pmtiles_file is None:
+                continue
+            generated.append(sitemap_id)
 
-    assert pmtiles_to_sitemap_id, f"No pmtiles files were generated in {pmtiles_dir}"
-
-    if RUNNING_AS_TEST_OR_DEV():
-        get_dagster_logger().warning("Skipping export as we are running in test mode")
-        return
-
-    s3 = S3()
-
-    for pmtiles_file, sitemap_id in pmtiles_to_sitemap_id.items():
-        # the s3 client url encodes the object key, so the raw sitemap id
-        # can be used both here and when fetching the object
-        remote_path = f"{EXPORTS_PREFIX_IN_S3}pmtiles/{sitemap_id}.pmtiles"
-        get_dagster_logger().info(
-            f"Uploading {remote_path} of size {pmtiles_file.stat().st_size} to bucket '{s3.bucket}' in the object store"
-        )
-        with pmtiles_file.open("rb") as f:
-            s3.load_stream(
-                stream=f,
-                remote_path=remote_path,
-                content_length=pmtiles_file.stat().st_size,
-                content_type="application/vnd.pmtiles",
-                headers={},
+            if not upload:
+                continue
+            # upload right away so the work for this sitemap is kept
+            # even if a later one fails
+            get_dagster_logger().info(
+                f"Uploading {remote_path} of size {pmtiles_file.stat().st_size} to bucket '{s3.bucket}' in the object store"
             )
+            with pmtiles_file.open("rb") as f:
+                s3.load_stream(
+                    stream=f,
+                    remote_path=remote_path,
+                    content_length=pmtiles_file.stat().st_size,
+                    content_type="application/vnd.pmtiles",
+                    headers={PMTILES_SOURCE_HASH_METADATA_KEY: source_hash},
+                )
+
+    get_dagster_logger().info(
+        f"Generated pmtiles for {len(generated)} sitemaps: {generated}. "
+        f"Skipped {len(unchanged)} sitemaps whose parquet is unchanged since "
+        f"their pmtiles were generated: {unchanged}"
+    )
+    assert generated or unchanged, (
+        f"No pmtiles files were generated in {pmtiles_dir} or found unchanged in s3"
+    )
 
 
 def _guess_content_type(file: Path) -> str:

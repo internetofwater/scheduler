@@ -83,6 +83,27 @@ class S3:
             ]
         )
 
+    def user_metadata(self, remote_path: str, key: str) -> str | None:
+        """
+        Get a piece of user metadata that was set on an object when it was
+        uploaded, or None if the object or the metadata key does not exist
+        """
+        try:
+            obj = self.client.stat_object(self.bucket, remote_path)
+        except minio.error.S3Error as e:
+            if e.code in ("NoSuchKey", "NoSuchObject"):
+                return None
+            raise
+        metadata = obj.metadata or {}
+        # minio sends user metadata as x-amz-meta-*; GCS stores it as
+        # custom metadata and may return it as x-goog-meta-* instead.
+        # The header dict is case insensitive
+        for prefix in ("x-amz-meta-", "x-goog-meta-"):
+            value = metadata.get(f"{prefix}{key}")
+            if value:
+                return value
+        return None
+
     def load(self, data: Any, remote_path: str):
         """Load arbitrary data into s3 bucket"""
         f = io.BytesIO()
